@@ -1,99 +1,96 @@
 # Yum GRE pipeline for the Moyai fork.
 #
-# Upstream builds on GitHub Actions (.github/workflows/). This file is the GitLab
-# equivalent of the two jobs the GRE deployment needs and nothing more:
-#   1. an immutable application image, with its digest captured
-#   2. the Helm chart, published as an OCI artifact for Argo CD to pull
+# Uses the house BitOps publish pipeline, the same include every *-helm repo in the
+# org carries. One job builds and pushes the image to this project's GitLab registry
+# AND packages the chart to s3://yc-commerce-nonprod-helm-repo/charts, which the
+# shared-services AppProject already allows as a source - so Argo CD needs no
+# per-chart registry credential.
 #
-# The chart requires a pinned image.digest, so the digest from `image` is the
-# input to the Helm values in operations-platform. It is printed and kept as a
-# dotenv artifact rather than wired automatically: changing a running
-# installation's digest is a reviewed maintenance procedure, not a deploy.
-# See moyai-deployment-design.md section 5.2.
-
-stages: [verify, build, publish]
+# Three additions, each with a reason:
+#
+#   * `materialize chart for publish` - publish-helm.sh only looks at ./helm, and the
+#     chart lives at charts/moyai where upstream keeps it. Copying it in .pre and
+#     handing it forward as an artifact is cheaper than moving the chart: a move
+#     would have to edit upstream's own .github/workflows/helm.yml,
+#     scripts/build_helm_bundle.py, charts/moyai/README.md and deploy/docker/README.md,
+#     and every vendor pull from BerriAI would then conflict on all four.
+#
+#   * `chart tests` - BitOps has no chart-verification stage. These render the chart
+#     in both supported modes and assert the cross-resource contracts, which is what
+#     catches a breaking template change before Argo CD applies it.
+#
+#   * `image digest` - publish-docker.sh pushes TAGS. charts/moyai refuses a tag and
+#     requires a pinned sha256 digest, so this reads the digest of the tag that was
+#     just pushed and prints it for the Port helm-chart values. It does not write it
+#     anywhere: changing a running installation's digest is a reviewed maintenance
+#     procedure, not a deploy. See moyai-deployment-design.md section 5.2.
 
 variables:
+  # Deploys are GitOps via Argo CD, driven from Port. BitOps does not deploy this.
+  SKIP_DEPLOY: "1"
+  SKIP_MR_DEPLOY: "1"
+
+include:
+  - project: 'yumbrands/yumdev/yumsre-infraops/bitops'
+    file: '/pipelines/.gitlab-ci.publish-and-deploy.yml'
+
+materialize chart for publish:
+  stage: .pre
+  image: registry.gitlab.com/yumbrands/yumdev/yum-shared/docker-images/docker:28.0.4
+  script:
+    - cp -a charts/moyai helm
+    - test -f helm/Chart.yaml
+  artifacts:
+    paths:
+      - helm/
+    expire_in: 1 day
+
+chart tests:
+  stage: test
   # Pinned: the chart renders differently across Helm minor versions.
-  HELM_VERSION: "4.3.2"
-  CHART_DIR: charts/moyai
-
-# ---------------------------------------------------------------- verify
-
-chart:
-  stage: verify
-  image: alpine/helm:${HELM_VERSION}
+  image: alpine/helm:4.3.2
   before_script:
     - apk add --no-cache python3 py3-pytest py3-yaml
   script:
-    - helm lint ${CHART_DIR} -f ${CHART_DIR}/ci/bundled.yaml
-    - helm lint ${CHART_DIR} -f ${CHART_DIR}/ci/external.yaml
+    - helm lint charts/moyai -f charts/moyai/ci/bundled.yaml
+    - helm lint charts/moyai -f charts/moyai/ci/external.yaml
     - python3 -m pytest charts/tests/test_chart.py --confcutdir=charts -q
+
+image digest:
+  stage: docker
+  image: registry.gitlab.com/yumbrands/yumdev/yum-shared/docker-images/docker:28.0.4
   rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-
-# ---------------------------------------------------------------- build
-
-image:
-  stage: build
-  image: docker:28-cli
-  services: [docker:28-dind]
-  variables:
-    DOCKER_TLS_CERTDIR: "/certs"
-    DOCKER_HOST: tcp://docker:2376
-    DOCKER_TLS_VERIFY: "1"
-    DOCKER_CERT_PATH: "/certs/client"
+    - if: $CI_MERGE_REQUEST_ID == null && $CI_COMMIT_REF_NAME == $CI_DEFAULT_BRANCH
+      when: on_success
   before_script:
-    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+    - apk update && apk add --no-cache curl jq
   script:
-    # Multi-stage: Node 22 (frontend) -> Rust 1.88 (AgentChat native SDK) -> Python 3.13.
-    # Not a cheap build; the registry cache is what keeps it tolerable.
-    - docker buildx create --use --driver docker-container || true
+    # Same tag publish-docker.sh applies on the default branch, from
+    # bitops/scripts/gitlab/build-publish-version.sh.
+    - TAG="$(echo "${CI_COMMIT_REF_NAME}-${CI_COMMIT_SHORT_SHA}" | tr '[:upper:]' '[:lower:]')"
     - |
-      docker buildx build \
-        --platform linux/amd64 \
-        --build-arg MOYAI_BUILD_SHA="$CI_COMMIT_SHA" \
-        --cache-from "type=registry,ref=${CI_REGISTRY_IMAGE}:buildcache" \
-        --cache-to "type=registry,ref=${CI_REGISTRY_IMAGE}:buildcache,mode=max" \
-        --tag "${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHA}" \
-        --push .
-    # The digest is the contract with the chart. Fail loudly if it is unreadable.
-    - |
-      DIGEST=$(docker buildx imagetools inspect "${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHA}" \
-                 --format '{{.Manifest.Digest}}')
+      REPO_ID=$(curl -sfS --header "JOB-TOKEN: $CI_JOB_TOKEN" \
+        "$CI_API_V4_URL/projects/$CI_PROJECT_ID/registry/repositories" \
+        | jq -r --arg path "$CI_REGISTRY_IMAGE" '.[] | select(.location == $path) | .id')
+      test -n "$REPO_ID" || { echo "no registry repository matching $CI_REGISTRY_IMAGE" >&2; exit 1; }
+      DIGEST=$(curl -sfS --header "JOB-TOKEN: $CI_JOB_TOKEN" \
+        "$CI_API_V4_URL/projects/$CI_PROJECT_ID/registry/repositories/$REPO_ID/tags/$TAG" \
+        | jq -r '.digest')
       case "$DIGEST" in
         sha256:*) : ;;
-        *) echo "refusing to publish an unpinnable digest: '$DIGEST'" >&2; exit 1 ;;
+        *) echo "refusing to report an unpinnable digest: '$DIGEST'" >&2; exit 1 ;;
       esac
-      echo "MOYAI_IMAGE_DIGEST=$DIGEST" > image.env
-      echo "MOYAI_IMAGE=${CI_REGISTRY_IMAGE}" >> image.env
+      CHART_VERSION=$(awk '/^version:/ {print $2}' charts/moyai/Chart.yaml)
+      echo "MOYAI_IMAGE_DIGEST=$DIGEST"  > image.env
+      echo "MOYAI_IMAGE=$CI_REGISTRY_IMAGE" >> image.env
       echo
-      echo "Set these in operations-platform/apps/moyai/shared-services/values.yaml:"
-      echo "  image.repository: ${CI_REGISTRY_IMAGE}"
-      echo "  image.digest:     $DIGEST"
+      echo "Set these on the moyai helm chart in Port:"
+      echo "  image.repository                       $CI_REGISTRY_IMAGE"
+      echo "  image.digest                           $DIGEST"
+      echo "  podLabels.tags.datadoghq.com/version   $(echo "${DIGEST#sha256:}" | cut -c1-7)"
+      echo "  chartVersion                           $CHART_VERSION"
+      echo "  repoURL                                s3://yc-commerce-nonprod-helm-repo/charts"
   artifacts:
     reports:
       dotenv: image.env
     expire_in: 90 days
-  after_script:
-    - docker logout "$CI_REGISTRY" || true
-  rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-
-# ---------------------------------------------------------------- publish
-
-chart-package:
-  stage: publish
-  image: alpine/helm:${HELM_VERSION}
-  needs: [chart, image]
-  script:
-    - echo "$CI_REGISTRY_PASSWORD" | helm registry login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
-    - helm package ${CHART_DIR} --destination .
-    - CHART_VERSION=$(helm show chart ${CHART_DIR} | awk '/^version:/ {print $2}')
-    - helm push "moyai-${CHART_VERSION}.tgz" "oci://${CI_REGISTRY}/${CI_PROJECT_PATH}/charts"
-    - echo "Chart published: oci://${CI_REGISTRY}/${CI_PROJECT_PATH}/charts/moyai @ ${CHART_VERSION}"
-  after_script:
-    - helm registry logout "$CI_REGISTRY" || true
-  rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
