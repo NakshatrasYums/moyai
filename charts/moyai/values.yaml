@@ -36,9 +36,15 @@ persistence:
   existingClaim: ""
   storageClass: ""
   size: 5Gi
+# Yum: every resources block below carries a cpu LIMIT as well as a request. Upstream omits
+# the cpu limit, which makes the chart undeployable into a namespace whose ResourceQuota
+# tracks limits.cpu - the quota evaluator rejects the whole pod if any container or init
+# container omits a tracked resource, with a message that reads like a sizing problem.
+# Defaulting them here (rather than relying on every deployment's values file to set all
+# four blocks, or on a LimitRange in the namespace) is what keeps that from being a trap.
 resources:
   requests: {cpu: 250m, memory: 512Mi}
-  limits: {memory: 2Gi}
+  limits: {cpu: 1, memory: 2Gi}
 nodeSelector: {}
 tolerations: []
 affinity: {}
@@ -46,7 +52,7 @@ proxy:
   image: nginx:1.28-alpine@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236
   resources:
     requests: {cpu: 50m, memory: 64Mi}
-    limits: {memory: 256Mi}
+    limits: {cpu: 200m, memory: 256Mi}
 ingress:
   enabled: false
   className: ""
@@ -64,7 +70,7 @@ postgresql:
     size: 20Gi
   resources:
     requests: {cpu: 250m, memory: 512Mi}
-    limits: {memory: 2Gi}
+    limits: {cpu: 1, memory: 2Gi}
 temporal:
   bundled: false
   # Required for external Temporal. Namespace must already exist.
@@ -76,4 +82,4 @@ temporal:
   adminImage: temporalio/admin-tools:1.32.1@sha256:9ef0dc5b063bf4ffd5c1512de72e0e73e225bd2c7006a18ce69bd592a8862a83
   resources:
     requests: {cpu: 500m, memory: 512Mi}
-    limits: {memory: 2Gi}
+    limits: {cpu: 1, memory: 2Gi}

@@ -55,9 +55,10 @@ spec:
             - name: scripts
               mountPath: /setup
               readOnly: true
-          resources:
-            requests: {cpu: 100m, memory: 128Mi}
-            limits: {memory: 512Mi}
+          # Yum: upstream hardcoded limits here with no cpu limit, which a ResourceQuota
+          # tracking limits.cpu rejects. Reads the same values block as the temporal
+          # container below, so quota arithmetic is unchanged.
+          resources: {{ .Values.temporal.resources | toJson }}
       containers:
         - name: temporal
           image: {{ .Values.temporal.image }}

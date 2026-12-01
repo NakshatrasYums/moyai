@@ -152,3 +152,45 @@ def test_pod_labels_cannot_hijack_the_selector():
     selector = deployment['spec']['selector']['matchLabels']
     assert labels['app.kubernetes.io/component'] == 'moyai'
     assert selector.items() <= labels.items()
+
+
+def _cpu(value):
+    """Millicores from a Kubernetes cpu quantity."""
+    text = str(value)
+    return float(text[:-1]) if text.endswith('m') else float(text) * 1000
+
+
+def test_every_container_declares_the_resources_a_quota_tracks():
+    """A namespace ResourceQuota that tracks cpu/memory rejects the whole pod at admission if
+    ANY container - init containers included - omits a tracked resource. Upstream leaves two
+    uncovered: application.yaml's `permissions` has no resources block at all, and temporal's
+    `schema` hardcodes memory-only limits. Both now read a values block, which is what lets
+    this deploy into a quota'd namespace without a LimitRange supplying the defaults."""
+    uncovered = []
+    for obj in render():
+        if obj['kind'] not in ('Deployment', 'StatefulSet'):
+            continue
+        pod = obj['spec']['template']['spec']
+        for group in ('initContainers', 'containers'):
+            for container in pod.get(group, []):
+                resources = container.get('resources') or {}
+                for section in ('requests', 'limits'):
+                    for key in ('cpu', 'memory'):
+                        if key not in (resources.get(section) or {}):
+                            uncovered.append(f"{obj['metadata']['name']}/{container['name']}"
+                                             f" missing {section}.{key}")
+    assert uncovered == []
+
+
+def test_covering_the_init_containers_does_not_raise_the_quota_footprint():
+    """A pod's usage against a quota is max(sum of containers, max of initContainers), so
+    giving the init containers the same block as the app containers is free. Pinned because
+    raising the init limits past the container sum is how a namespace quota silently stops
+    fitting - the symptom is a failed admission that reads like a sizing problem."""
+    for obj in render():
+        if obj['kind'] not in ('Deployment', 'StatefulSet'):
+            continue
+        pod = obj['spec']['template']['spec']
+        containers = sum(_cpu(c['resources']['limits']['cpu']) for c in pod['containers'])
+        inits = [_cpu(c['resources']['limits']['cpu']) for c in pod.get('initContainers', [])]
+        assert not inits or max(inits) <= containers, obj['metadata']['name']

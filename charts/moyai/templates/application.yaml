@@ -69,6 +69,12 @@ spec:
             allowPrivilegeEscalation: false
             capabilities: {drop: [ALL], add: [CHOWN, FOWNER, DAC_OVERRIDE]}
           {{- include "moyai.mounts" . | nindent 10 }}
+          # Yum: upstream declares no resources here. A namespace ResourceQuota that tracks
+          # limits.cpu rejects the whole pod at admission if ANY container - init containers
+          # included - omits a tracked resource. Reuses .Values.resources like the init
+          # containers below; free in quota terms, since a pod's usage is
+          # max(sum of containers, max of initContainers) and the app containers dominate.
+          resources: {{ .Values.resources | toJson }}
         {{- $steps := list "initialize" -}}
         {{- if .Values.temporal.bundled }}{{ $steps = prepend $steps "namespace" }}{{ end }}
         {{- range $steps }}
