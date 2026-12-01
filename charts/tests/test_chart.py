@@ -127,3 +127,28 @@ def test_default_does_not_expose_a_separate_listener():
 def test_unsafe_or_incompatible_broker_chart_urls_are_rejected(url):
     with pytest.raises(subprocess.CalledProcessError):
         render('bundled', 'test', '--set-string', 'brokerUrl=' + url)
+
+
+def test_pod_labels_reach_the_pod_without_breaking_the_selector():
+    """Datadog unified tagging needs arbitrary pod labels; the selector must survive them."""
+    objects = render('bundled', 'test', '--set-json',
+                     'podLabels={"tags.datadoghq.com/service":"moyai",'
+                     '"tags.datadoghq.com/env":"shared-services"}')
+    deployment = named(objects, 'Deployment', 'test-moyai')
+    labels = deployment['spec']['template']['metadata']['labels']
+    assert labels['tags.datadoghq.com/service'] == 'moyai'
+    assert labels['tags.datadoghq.com/env'] == 'shared-services'
+    # The chart's own selector labels must still be present and match the selector.
+    selector = deployment['spec']['selector']['matchLabels']
+    assert selector.items() <= labels.items()
+
+
+def test_pod_labels_cannot_hijack_the_selector():
+    """A stray podLabels value must not be able to break pod/selector agreement."""
+    objects = render('bundled', 'test', '--set-json',
+                     'podLabels={"app.kubernetes.io/component":"hijacked"}')
+    deployment = named(objects, 'Deployment', 'test-moyai')
+    labels = deployment['spec']['template']['metadata']['labels']
+    selector = deployment['spec']['selector']['matchLabels']
+    assert labels['app.kubernetes.io/component'] == 'moyai'
+    assert selector.items() <= labels.items()

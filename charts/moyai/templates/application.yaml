@@ -12,7 +12,11 @@ spec:
     matchLabels: {app.kubernetes.io/instance: {{ .Release.Name }}, app.kubernetes.io/component: moyai}
   template:
     metadata:
-      labels: {app.kubernetes.io/instance: {{ .Release.Name }}, app.kubernetes.io/component: moyai}
+      # Yum: podLabels merged UNDER the chart's own selector labels. merge's first argument
+      # wins, so a stray podLabels value cannot change the selector - and because this emits a
+      # single mapping, a collision does not produce a duplicate YAML key (which strict
+      # kubectl validation rejects, even though Argo and yaml.safe_load tolerate last-wins).
+      labels: {{- merge (dict "app.kubernetes.io/instance" .Release.Name "app.kubernetes.io/component" "moyai") (.Values.podLabels | default dict) | toYaml | nindent 8 }}
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/config.yaml") . | sha256sum }}
     spec:

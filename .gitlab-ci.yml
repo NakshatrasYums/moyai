@@ -1,0 +1,99 @@
+# Yum GRE pipeline for the Moyai fork.
+#
+# Upstream builds on GitHub Actions (.github/workflows/). This file is the GitLab
+# equivalent of the two jobs the GRE deployment needs and nothing more:
+#   1. an immutable application image, with its digest captured
+#   2. the Helm chart, published as an OCI artifact for Argo CD to pull
+#
+# The chart requires a pinned image.digest, so the digest from `image` is the
+# input to the Helm values in operations-platform. It is printed and kept as a
+# dotenv artifact rather than wired automatically: changing a running
+# installation's digest is a reviewed maintenance procedure, not a deploy.
+# See moyai-deployment-design.md section 5.2.
+
+stages: [verify, build, publish]
+
+variables:
+  # Pinned: the chart renders differently across Helm minor versions.
+  HELM_VERSION: "4.3.2"
+  CHART_DIR: charts/moyai
+
+# ---------------------------------------------------------------- verify
+
+chart:
+  stage: verify
+  image: alpine/helm:${HELM_VERSION}
+  before_script:
+    - apk add --no-cache python3 py3-pytest py3-yaml
+  script:
+    - helm lint ${CHART_DIR} -f ${CHART_DIR}/ci/bundled.yaml
+    - helm lint ${CHART_DIR} -f ${CHART_DIR}/ci/external.yaml
+    - python3 -m pytest charts/tests/test_chart.py --confcutdir=charts -q
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# ---------------------------------------------------------------- build
+
+image:
+  stage: build
+  image: docker:28-cli
+  services: [docker:28-dind]
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+    DOCKER_HOST: tcp://docker:2376
+    DOCKER_TLS_VERIFY: "1"
+    DOCKER_CERT_PATH: "/certs/client"
+  before_script:
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+  script:
+    # Multi-stage: Node 22 (frontend) -> Rust 1.88 (AgentChat native SDK) -> Python 3.13.
+    # Not a cheap build; the registry cache is what keeps it tolerable.
+    - docker buildx create --use --driver docker-container || true
+    - |
+      docker buildx build \
+        --platform linux/amd64 \
+        --build-arg MOYAI_BUILD_SHA="$CI_COMMIT_SHA" \
+        --cache-from "type=registry,ref=${CI_REGISTRY_IMAGE}:buildcache" \
+        --cache-to "type=registry,ref=${CI_REGISTRY_IMAGE}:buildcache,mode=max" \
+        --tag "${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHA}" \
+        --push .
+    # The digest is the contract with the chart. Fail loudly if it is unreadable.
+    - |
+      DIGEST=$(docker buildx imagetools inspect "${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHA}" \
+                 --format '{{.Manifest.Digest}}')
+      case "$DIGEST" in
+        sha256:*) : ;;
+        *) echo "refusing to publish an unpinnable digest: '$DIGEST'" >&2; exit 1 ;;
+      esac
+      echo "MOYAI_IMAGE_DIGEST=$DIGEST" > image.env
+      echo "MOYAI_IMAGE=${CI_REGISTRY_IMAGE}" >> image.env
+      echo
+      echo "Set these in operations-platform/apps/moyai/shared-services/values.yaml:"
+      echo "  image.repository: ${CI_REGISTRY_IMAGE}"
+      echo "  image.digest:     $DIGEST"
+  artifacts:
+    reports:
+      dotenv: image.env
+    expire_in: 90 days
+  after_script:
+    - docker logout "$CI_REGISTRY" || true
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# ---------------------------------------------------------------- publish
+
+chart-package:
+  stage: publish
+  image: alpine/helm:${HELM_VERSION}
+  needs: [chart, image]
+  script:
+    - echo "$CI_REGISTRY_PASSWORD" | helm registry login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+    - helm package ${CHART_DIR} --destination .
+    - CHART_VERSION=$(helm show chart ${CHART_DIR} | awk '/^version:/ {print $2}')
+    - helm push "moyai-${CHART_VERSION}.tgz" "oci://${CI_REGISTRY}/${CI_PROJECT_PATH}/charts"
+    - echo "Chart published: oci://${CI_REGISTRY}/${CI_PROJECT_PATH}/charts/moyai @ ${CHART_VERSION}"
+  after_script:
+    - helm registry logout "$CI_REGISTRY" || true
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
